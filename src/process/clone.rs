@@ -17,7 +17,8 @@ use libkernel::{
     memory::address::UA,
 };
 use ringbuf::Arc;
-
+use crate::drivers::timer::now;
+use super::owned::TaskMetrics;
 pub static NUM_FORKS: AtomicUsize = AtomicUsize::new(0);
 
 bitflags! {
@@ -178,6 +179,11 @@ pub async fn sys_clone(
                 last_account: AtomicUsize::new(0),
             }),
             in_syscall: false,
+            metrics: SpinLock::new(TaskMetrics {
+            created_at: now().unwrap(),
+            first_run_at: None,
+            completed_at: None,
+        }),
         }
     };
 

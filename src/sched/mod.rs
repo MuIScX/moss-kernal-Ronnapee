@@ -19,6 +19,16 @@ use log::warn;
 use runqueue::{RunQueue, SwitchResult};
 use sched_task::SchedulableTask;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedPolicy {
+    Eevdf,
+    RoundRobin,
+}
+
+pub static ACTIVE_POLICY: SchedPolicy = SchedPolicy::RoundRobin;
+
+
+
 pub mod current;
 mod runqueue;
 pub mod sched_task;
@@ -266,7 +276,7 @@ impl SchedState {
         let now = now().expect("systimer not running");
 
         self.advance_vclock(now);
-
+        new_task.enqueue_time = Some(now);
         new_task.inserting_into_runqueue(self.vclock);
 
         if let Some(current) = self.run_q.current() {
@@ -314,10 +324,15 @@ impl SchedState {
             // scheduler core to see if a real task has arrived.
             if current.is_idle_task() {
                 needs_resched = true;
-            } else if current.tick(now_inst) {
-                // Otherwise, check if the real task expired
-                needs_resched = true;
-            }
+                } else {
+                    let expired = match ACTIVE_POLICY {
+                        SchedPolicy::Eevdf      => current.tick(now_inst),
+                        SchedPolicy::RoundRobin => current.tick_rr(now_inst),
+                    };
+                    if expired {
+                        needs_resched = true;
+                    }
+                }
         } else {
             needs_resched = true;
         }
@@ -335,8 +350,10 @@ impl SchedState {
         self.force_resched = false;
 
         // Select Next Task.
-        let next_task_desc = self.run_q.find_next_runnable_desc(self.vclock);
-
+        let next_task_desc = match ACTIVE_POLICY {
+            SchedPolicy::Eevdf      => self.run_q.find_next_runnable_desc(self.vclock),
+            SchedPolicy::RoundRobin => self.run_q.find_next_rr_desc(),
+        };
         match self.run_q.switch_tasks(next_task_desc, now_inst) {
             SwitchResult::AlreadyRunning => {
                 // Nothing to do.

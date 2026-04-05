@@ -30,6 +30,8 @@ pub struct RunQueue {
     total_weight: u64,
     pub(super) queue: BTreeMap<TaskDescriptor, Box<SchedulableTask>>,
     pub(super) running_task: Option<Box<SchedulableTask>>,
+    enqueue_seq: BTreeMap<TaskDescriptor, u64>,
+    next_seq: u64,
 }
 
 impl RunQueue {
@@ -38,6 +40,8 @@ impl RunQueue {
             total_weight: 0,
             queue: BTreeMap::new(),
             running_task: None,
+            enqueue_seq: BTreeMap::new(),  
+            next_seq: 0,   
         }
     }
 
@@ -55,6 +59,7 @@ impl RunQueue {
                 return SwitchResult::AlreadyRunning;
             }
         };
+        self.enqueue_seq.remove(&next_task);
 
         new_task.about_to_execute(now_inst);
 
@@ -152,18 +157,39 @@ impl RunQueue {
 
         best_queued_desc
     }
+pub fn find_next_rr_desc(&self) -> TaskDescriptor {
+    let best = self.queue
+        .iter()
+        .filter(|(desc, task)| {
+            !task.is_idle_task()
+                && matches!(
+                    *task.state.lock_save_irq(),
+                    TaskState::Runnable
+                )
+        })
+        .min_by_key(|(desc, _)| {
+            self.enqueue_seq.get(desc).copied().unwrap_or(u64::MAX)
+        });
 
+    match best {
+        Some((desc, _)) => *desc,
+        None => self.fallback_current_or_idle(),
+    }
+}
     /// Inserts `task` into this CPU's run-queue.
     pub fn enqueue_task(&mut self, new_task: Box<SchedulableTask>) {
         if !new_task.is_idle_task() {
             self.total_weight = self.total_weight.saturating_add(new_task.weight() as u64);
         }
-
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.enqueue_seq.insert(new_task.descriptor(), seq);
         if let Some(old_task) = self.queue.insert(new_task.descriptor(), new_task) {
             // Handle the edge case where we overwrite a task. If we replaced
             // someone, we must subtract their weight to avoid accounting drift.
             warn!("Overwrote active task {:?}", old_task.descriptor());
             self.total_weight = self.total_weight.saturating_sub(old_task.weight() as u64);
+            self.enqueue_seq.remove(&old_task.descriptor());
         }
     }
 }

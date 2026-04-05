@@ -47,6 +47,7 @@ use crate::{
     },
     kernel::{
         hostname::sys_sethostname, power::sys_reboot, rand::sys_getrandom, sysinfo::sys_sysinfo,
+        syslog::{syslog_dump, syslog_record},
         uname::sys_uname,
     },
     memory::{
@@ -95,6 +96,9 @@ use libkernel::{
     error::{KernelError, syscall_error::kern_err_to_syscall},
     memory::address::{TUA, UA, VA},
 };
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static LAST_SYSCALL_NR: AtomicU32 = AtomicU32::new(0);
 
 pub async fn handle_syscall() {
     current_task().update_accounting(None);
@@ -433,6 +437,11 @@ pub async fn handle_syscall() {
             )
             .await
         }
+            0x74 => {
+                let history = syslog_dump();
+                log::info!("[dmesg]\n{}", history);
+                Ok(0)
+            }
         0x75 => {
             sys_ptrace(
                 arg1 as _,
@@ -647,6 +656,10 @@ pub async fn handle_syscall() {
     };
 
     current_task().ctx.user_mut().x[0] = ret_val.cast_unsigned() as u64;
+    if nr != 0x74 {
+        let pid = current_task().tid.value() as u32;
+        syslog_record(nr, pid);
+    }
     ptrace_stop(TracePoint::SyscallExit).await;
     current_task().update_accounting(None);
     current_task().in_syscall = false;

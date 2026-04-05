@@ -77,7 +77,10 @@ impl Tty {
             if translate_newline && byte == b'\n' {
                 self.console.write_char('\r');
                 self.console.write_char('\n');
-            } else {
+
+                
+            } 
+            else {
                 self.console.write_char(byte.into());
             }
         }

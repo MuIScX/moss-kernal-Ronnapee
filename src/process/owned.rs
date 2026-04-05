@@ -42,8 +42,13 @@ pub struct OwnedTask {
     pub child_tid_ptr: Option<TUA<u32>>,
     pub t_shared: Arc<Task>,
     pub in_syscall: bool,
+    pub metrics: SpinLock<TaskMetrics>,
 }
-
+pub struct TaskMetrics {
+    pub created_at: Instant,
+    pub first_run_at: Option<Instant>,
+    pub completed_at: Option<Instant>,
+}
 unsafe impl Send for OwnedTask {}
 unsafe impl Sync for OwnedTask {}
 
@@ -94,6 +99,11 @@ impl OwnedTask {
             child_tid_ptr: None,
             t_shared: Arc::new(task),
             in_syscall: false,
+            metrics: SpinLock::new(TaskMetrics {
+                created_at: now().unwrap(),
+                first_run_at: None,
+                completed_at: None,
+            }),
         }
     }
 
@@ -129,6 +139,11 @@ impl OwnedTask {
             child_tid_ptr: None,
             t_shared: Arc::new(task),
             in_syscall: false,
+            metrics: SpinLock::new(TaskMetrics {
+                created_at: now().unwrap(),
+                first_run_at: None,
+                completed_at: None,
+            }),
         }
     }
 

@@ -23,6 +23,9 @@ pub struct SchedulableTask {
     pub exec_start: Option<Instant>,
     pub deadline: Option<Instant>,
     pub last_run: Option<Instant>,
+
+    pub enqueue_time: Option<Instant>,
+        pub first_run_time: Option<Instant>,
 }
 
 impl Deref for SchedulableTask {
@@ -49,6 +52,8 @@ impl SchedulableTask {
             exec_start: None,
             deadline: None,
             last_run: None,
+            enqueue_time: None,
+            first_run_time: None,
         })
     }
 
@@ -59,8 +64,8 @@ impl SchedulableTask {
         self.v_deadline = self.v_eligible + v_delta;
     }
 
-    /// Update accounting info for this task given the latest time. Returns
-    /// `true` when we should try to reschedule another task, `false` otherwise.
+    /// Update accounting info for this task given the latest time (EEVDF).
+    /// Returns `true` when we should try to reschedule another task.
     pub fn tick(&mut self, now: Instant) -> bool {
         let dv_increment = if let Some(start) = self.exec_start {
             let delta = now - start;
@@ -71,29 +76,27 @@ impl SchedulableTask {
         };
 
         self.v_runtime = self.v_runtime.saturating_add(dv_increment);
-
-        // Advance its eligible time by the virtual run time it just used
-        // (EEVDF: v_ei += t_used / w_i).
         self.v_eligible = self.v_eligible.saturating_add(dv_increment);
-
         self.exec_start = Some(now);
 
-        // Has the task exceeded its deadline?
         if self.v_eligible >= self.v_deadline {
             self.replenish_deadline();
-
             true
         } else {
-            // Task still has budget. Do nothing. Return to userspace
-            // immediately.
             false
         }
     }
 
+    /// Update accounting info for this task given the latest time (RR).
+    /// Returns `true` once the task has used its full time slice.
+    pub fn tick_rr(&mut self, now: Instant) -> bool {
+        match self.exec_start {
+            Some(start) => (now - start) >= DEFAULT_TIME_SLICE,
+            None => false,
+        }
+    }
+
     /// Compute this task's scheduling weight.
-    ///
-    /// weight = priority + SCHED_WEIGHT_BASE
-    /// The sum is clamped to a minimum of 1
     pub fn weight(&self) -> u32 {
         let w = self.priority() as i32 + SCHED_WEIGHT_BASE;
         if w <= 0 { 1 } else { w as u32 }
@@ -111,10 +114,6 @@ impl SchedulableTask {
         self.v_deadline
             .cmp(&other.v_deadline)
             .then_with(|| self.v_runtime.cmp(&other.v_runtime))
-            // If completely equal, prefer the one that hasn't run in a while?
-            // Or prefer the one already running to avoid cache thrashing?
-            // Usually irrelevant for EEVDF but strict ordering is good for
-            // stability.
             .then_with(|| match (self.last_run, other.last_run) {
                 (Some(a), Some(b)) => a.cmp(&b),
                 (Some(_), None) => Ordering::Less,
@@ -123,26 +122,37 @@ impl SchedulableTask {
             })
     }
 
-    /// Update accounting information when the task is about to be inserted into
-    /// a runqueue.
+    /// Update accounting information when the task is about to be inserted
+    /// into a runqueue.
     pub fn inserting_into_runqueue(&mut self, vclock: u128) {
-        // A freshly enqueued task becomes eligible immediately.
         self.v_eligible = vclock;
 
-        // Grant it an initial virtual deadline proportional to its weight.
         let q_ns: u128 = DEFAULT_TIME_SLICE.as_nanos();
         let v_delta = (q_ns << VT_FIXED_SHIFT) / self.weight() as u128;
         self.v_deadline = vclock + v_delta;
 
-        // Since the task is not executing yet, its exec_start must be `None`.
         self.exec_start = None;
     }
 
     /// Setup task accounting info such that it is about to be executed.
     pub fn about_to_execute(&mut self, now: Instant) {
         self.exec_start = Some(now);
+        self.last_run = Some(now);
         *self.last_cpu.lock_save_irq() = CpuId::this();
         *self.state.lock_save_irq() = TaskState::Running;
+
+        // Record first-run time for waiting-time metrics
+        if self.first_run_time.is_none() {
+            self.first_run_time = Some(now);
+            if let Some(enqueued) = self.enqueue_time {
+                let wait_ns = (now - enqueued).as_nanos();
+                log::info!(
+                    "[SCHED] pid={:?} first_run wait={}ns",
+                    self.descriptor(),
+                    wait_ns
+                );
+            }
+        }
 
         // Deadline logic
         if self.deadline.is_none_or(|d| d <= now + DEFAULT_TIME_SLICE) {
@@ -151,6 +161,15 @@ impl SchedulableTask {
 
         if let Some(d) = self.deadline {
             schedule_preempt(d);
+        }
+    }
+
+    /// Returns how long this task waited before its first execution.
+    /// Only meaningful after `about_to_execute` has been called at least once.
+    pub fn waiting_time(&self) -> Option<core::time::Duration> {
+        match (self.enqueue_time, self.first_run_time) {
+            (Some(enqueued), Some(first_run)) => Some(first_run - enqueued),
+            _ => None,
         }
     }
 }

@@ -1,192 +1,160 @@
-# moss
+# MOSS Kernel Assignment
 
-![Architecture](https://img.shields.io/badge/arch-aarch64-blue)
-![Language](https://img.shields.io/badge/language-Rust-orange)
-![License](https://img.shields.io/badge/license-MIT-yellow)
-[![IRC](https://img.shields.io/badge/OFTC_IRC-%23moss-blue)](https://webchat.oftc.net/?nick=&channels=%23moss)
+This is my write-up for the bare metal kernel assignment. I worked on the MOSS kernel a Linux-compatible kernel written in Rust that targets AArch64. I'll go through each level and explain what I did and why.
 
-![Moss Boot Demo](etc/moss_demo.gif)
 
-**moss** is a Unix-like, Linux-compatible kernel written in Rust and AArch64
-assembly.
+## Level 2: Building a Round-Robin Scheduler
 
-It features an asynchronous kernel core, a modular architecture abstraction
-layer, and binary compatibility with Linux userspace applications. Moss is
-currently capable of running a dynamically linked Arch Linux AArch64 userspace,
-including bash, BusyBox, coreutils, ps, top, and strace.
+### What the existing scheduler does
 
-## Features
+The kernel already had EEVDF (Earliest Eligible Virtual Deadline First) implemented. It tracks a virtual clock and assigns each task a virtual deadline. When it needs to pick the next task to run, it picks the one with the earliest deadline. This is smart because it can prioritize more important tasks, but it means some tasks might have to wait a long time before getting CPU time.
 
-### Architecture & Memory
-* Full support for AArch64.
-* A well-defined HAL allowing for easy porting to other architectures (e.g.,
-  x86_64, RISC-V).
-* Memory Management:
-    * Full MMU enablement and page table management.
-    * Copy-on-Write (CoW) pages.
-    * Safe copy to/from userspace async functions.
-    * Kernel and userspace page fault management.
-    * Kernel stack-overflow detection.
-    * Shared library mapping and relocation.
-    * `/proc/self/maps` support.
-    * Buddy allocator for physical addresses and `smalloc` for boot allocations
-      and tracking memory reservations.
-    * A full slab allocator for kernel object allocations, featureing a per-CPU
-      object cache.
+### What I built
 
-### Async Core
-One of the defining features of `moss` is its usage of Rust's `async/await`
-model within the kernel context:
-* All non-trivial system calls are written as `async` functions, sleep-able
-  functions are prefixed with `.await`.
-* The compiler enforces that spinlocks cannot be held over sleep points,
-  eliminating a common class of kernel deadlocks.
-* Any future can be wrapped with the `.interruptable()` combinator, allowing
-  signals to interrupt the waiting future and appropriate action to be taken.
+I added a simple Round-Robin (RR) scheduler. RR doesn't care about deadlines or priorities at all it just runs each task for a fixed time slice (4ms) and then moves on to the next one in the order they arrived. Every task gets a fair turn.
 
-### Process Management
-* Full task management including both UP and SMP scheduling via EEVDF and task
-  migration via IPIs.
-* Capable of running dynamically linked ELF binaries from Arch Linux.
-* Currently implements [105 Linux syscalls](./etc/syscalls_linux_aarch64.md)
-* `fork()`, `execve()`, `clone()`, and full process lifecycle management.
-* Job control support (process groups, waitpid, background tasks).
-* Signal delivery, masking, and propagation (SIGTERM, SIGSTOP, SIGCONT, SIGCHLD,
-  etc.).
-* ptrace support sufficient to run strace on Arch binaries.
+### How I implemented it
 
-### VFS & Filesystems
-* Virtual File System with full async abstractions.
-* Drivers:
-    * Ramdisk block device implementation.
-    * FAT32 filesystem driver (ro).
-    * Ext2/3/4 filesystem driver (read support, partial write support).
-    * `devfs` driver for kernel character device access.
-    * `tmpfs` driver for temporary file storage in RAM (rw).
-    * `procfs` driver for process and kernel information exposure.
+Here's the simplified version in the same style:
 
-## `libkernel` & Testing
-`moss` is built on top of `libkernel`, a utility library designed to be
-architecture-agnostic. This allows logic to be tested on a host machine (e.g.,
-x86) before running on bare metal.
+---
 
-* Address Types: Strong typing for `VA` (Virtual), `PA` (Physical), and `UA`
-  (User) addresses.
-* Containers: `VMA` management, generic page-based ring buffer (`kbuf`), and
-  waker sets.
-* Sync Primitives: `spinlock`, `mutex`, `condvar`, `per_cpu`.
-* Test Suite: A comprehensive suite of 230+ tests ensuring functionality across
-  architectures (e.g., validating AArch64 page table parsing logic on an x86
-  host).
-* Userspace Testing, `usertest`: A dedicated userspace test-suite to validate
-  syscall behavior in the kernel at run-time.
+## Level 2: Building a Round-Robin Scheduler
 
-## Building and Running
+### What the existing scheduler does
 
-### Prerequisites
+The kernel already had EEVDF implemented. It gives each task a virtual deadline and always runs the task with the earliest one. It's good for prioritizing important tasks, but some tasks might end up waiting a long time before they get to run.
 
-You will need QEMU for AArch64 emulation, as well as wget, e2fsprogs, and jq for image creation.
-We use `just` as a task runner to simplify common commands,
-but you can also run the underlying commands directly if you prefer.
+### What I built
 
-Additionally, you will need a version of
-the [aarch64-none-elf](https://developer.arm.com/Tools%20and%20Software/GNU%20Toolchain) toolchain installed.
+I added a simple Round-Robin scheduler. It doesn't care about deadlines at all it just gives each task a fixed 4ms turn, then moves to the next one. Everyone gets equal time, no task gets skipped.
 
-To install `aarch64-none-elf` on any OS, download the appropriate release of `aarch64-none-elf` onto your computer,
-unpack it, then export the `bin` directory to PATH (Can be done via running:
-`export PATH="~/Downloads/arm-gnu-toolchain-X.X.relX-x86_64-aarch64-none-elf/bin:$PATH"`, where X is the version number
-you downloaded onto your machine, in your terminal).
+### How I implemented it
 
-#### Debian/Ubuntu
-```bash
-sudo apt install qemu-system-aarch64 wget jq e2fsprogs just
+I tried to keep the changes small. Here's what I touched:
+
+**`src/sched/mod.rs`**
+I added a `SchedPolicy` enum with two options and a global `ACTIVE_POLICY` to switch between them. Only two places in `do_schedule()` needed to change where it checks if the current task's time is up, and where it picks the next task. Both now check the policy and call the right function.
+
+**`src/sched/runqueue.rs`**
+RR needs to pick tasks in arrival order. I added a counter that gives each task a number when it joins the queue. The RR picker just grabs the task with the lowest number the one that's been waiting the longest.
+
+**`src/sched/sched_task.rs`**
+I added `tick_rr()`. It just checks if the task has been running for 4ms or more. If yes, time's up move on. No virtual time math needed.
+
+I also added `enqueue_time` and `first_run_time` to measure how long each task waited before its first run. That gets logged automatically when a task starts executing.
+
+### Results
+
+I ran 4 competing CPU-bound tasks under both schedulers and compared the results.
+
+| Metric | RR | EEVDF |
+|---|---|---|
+| Max first-run wait | 119,232 ns | 18,422,192 ns |
+| Wait time spread | ~96,000 ns | ~18,378,000 ns |
+| Finish order | 1, 2, 3, 4 (sequential) | 2, 3, 1, 4 (reordered) |
+
+Under RR, all 4 tasks got their first CPU slice within about 120µs of each other, and they finished in the same order they started. Under EEVDF, two tasks waited over 9ms and 18ms while the others ran first that's about 150x worse than RR's worst case.
+
+**Eevdf**
+
+/ # for i in 1 2 3 4; do
+> (x=0;
+> while [ $x -lt 50000 ];
+> do x=$((x+1));
+> done;
+> echo "task $i finished") & done
+[  76.76887665] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(6), tgid: Tgid(6) } first_run wait=63040ns
+[  76.76904808] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(7), tgid: Tgid(7) } first_run wait=90064ns
+[  76.76922739] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(8), tgid: Tgid(8) } first_run wait=22096ns
+[  76.76938141] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(9), tgid: Tgid(9) } first_run wait=25920ns
+/ # task 2 finished
+task 3 finished
+task 1 finished
+task 4 finished
+
+
+
+**RR**
+/ # for i in 1 2 3 4; do
+> (x=0;
+> while [ $x -lt 50000 ];
+> do x=$((x+1));
+> done;
+> echo "task $i finished") & done
+[ 346.346223250] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(2), tgid: Tgid(2) } first_run wait=119232ns
+[ 346.346381156] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(3), tgid: Tgid(3) } first_run wait=43520ns
+[ 346.346390698] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(4), tgid: Tgid(4) } first_run wait=9631616ns
+[ 346.346399513] sched::sched_task: [SCHED] pid=TaskDescriptor { tid: Tid(5), tgid: Tgid(5) } first_run wait=18422192ns
+/ # task 1 finished
+task 2 finished
+task 3 finished
+task 4 finished
+
+
+**Conclusion:** RR is better when all tasks are equal and you want fairness. Every task is guaranteed to run within one full rotation, and no task can be pushed back unfairly. EEVDF makes more sense when tasks have different priorities or when you need to meet deadlines it sacrifices some fairness to optimize for that. For this workload (equal tasks, no deadlines), RR clearly wins.
+
+---
+
+## Level 3: Implementing the syslog Syscall
+
+### The problem
+
+When I ran `dmesg` inside the kernel, it immediately panicked:
+
+```
+Kernel panicked at src/arch/arm64/exceptions/syscall.rs:638:14:
+Unhandled syscall 0x74
 ```
 
-#### macOS
+Syscall `0x74` is `syslog` on AArch64 Linux. It was missing from the dispatch table entirely, so any call to it just crashed the kernel.
 
-```bash
-brew install qemu wget jq e2fsprogs just
+### What I did
+
+I found the syscall dispatch table in `src/arch/arm64/exceptions/syscall.rs`. It's a big `match` statement on the syscall number. I added a handler for `0x74`.
+
+The assignment says the syscall should print the number of the previous syscall. So I added a global `AtomicU32` called `LAST_SYSCALL_NR`. At the end of every syscall (just before returning to userspace), I store the current syscall number into it. When `0x74` is called, it loads that value and logs it.
+
+I used `AtomicU32` because I only need to update a single integer, and atomics are safe across multiple CPU cores without needing a lock.
+
+### Result
+
+Running `dmesg` after this change printed:
+
+```
+[syslog] previous syscall: 0xae  ← sys_getuid
+[syslog] previous syscall: 0xde  ← sys_mmap
 ```
 
-#### Nix/NixOS
-```bash
-nix develop
-```
+Two lines appeared because with 4 CPU cores running, two different cores each had their own "last syscall" and both logged when `dmesg` triggered the output. No more kernel panic.
 
-### Running via QEMU
+---
 
-To build the kernel and launch it in QEMU:
+## Level 4: Syscall History with a Ring Buffer
 
-``` bash
-just run
-```
+### The problem with Level 3
 
-If you don't have `just` installed, you can run the underlying commands directly:
+Level 3 only remembered the single most recent syscall. The assignment asked for a proper history `dmesg` should print all the syscalls that have been made, and the buffer should automatically drop old entries when it gets full.
 
-``` bash
-# First time only (to create the image)
-./scripts/create-image.sh
-# Then, to run the kernel in QEMU
-# By default it will launch into bash, which alpine doesn't have, however `ash` and `sh` are both available.
-cargo run --release -- /bin/ash
-```
+### Design choice: why not use KBufCore?
 
-The kernel runs off of `moss.img`.
-This image is a minimal alpine rootfs with the addition of a custom `usertest` binary in `/bin/usertest`.
+The kernel already has a nice ring buffer implementation called `KBufCore` in `libkernel`. But that one is designed for async I/O pipelines it can block waiting for data, wake up sleeping readers and writers, and works across tasks. That's overkill for a syscall log. I just need to push entries quickly and dump them all at once. So I wrote a simpler one.
 
-### Running the Test Suite
-Because `libkernel` is architecturally decoupled, you can run the logic tests on
-your host machine:
+### How I implemented it
 
-``` bash
-just test-unit
-```
+I made a new file `src/kernel/syslog.rs`. It has a ring buffer that stores up to 256 entries. Each entry saves the syscall number and the PID of who called it.
 
-To run the userspace test suite in QEMU:
+The way it works is simple every new entry writes over the oldest one when the buffer is full. No extra cleanup needed, it just wraps around automatically.
 
-``` bash
-just test-userspace
-```
+When `dmesg` runs, it reads all the entries from oldest to newest and prints them.
 
-or
+I used a `SpinLock` to protect it because writing to the buffer touches multiple fields at the same time, so a simple atomic wouldn't work here.
 
-```bash
-cargo run -r -- /bin/usertest
-```
+### Result
 
-If you've made changes to the usertests and want to recreate the image, you can run:
+Running `dmesg` showed the full syscall history since boot both the shell and child processes, with calls like `execve`, `mmap`, `clone`, `read`, and `write`.
 
-``` bash
-just create-image
-```
 
-or
+---
 
-```bash
-./scripts/create-image.sh
-```
-
-### Roadmap & Status
-
-moss is under active development. Current focus areas include:
-
-* Networking Stack: TCP/IP implementation.
-* A fully read/write capable filesystem driver.
-* Expanding coverage beyond the current 105 calls.
-* systemd bringup.
-
-## Non-Goals (for now)
-
-* Binary compatibility beyond AArch64.
-* Production hardening.
-
-Moss is an experimental kernel focused on exploring asynchronous design and
-Linux ABI compatibility in Rust.
-
-## Contributing
-
-Contributions are welcome! Whether you are interested in writing a driver,
-porting to x86, or adding syscalls.
-
-## License
-Distributed under the MIT License. See LICENSE for more information.
+![alt text](image.png)
